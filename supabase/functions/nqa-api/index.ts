@@ -1,0 +1,442 @@
+import { createClient } from "npm:@supabase/supabase-js@2.95.0";
+import * as XLSX from "npm:xlsx@0.18.5";
+
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
+const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const db = createClient(SUPABASE_URL, SERVICE_KEY, {
+  auth: { autoRefreshToken: false, persistSession: false },
+});
+
+const GROUP_ID = "nursing_group";
+const IPD_IDS = [
+  "ipd_pediatrics", "ipd_med_female", "ipd_med_male", "ipd_parichat",
+  "ipd_monk", "ipd_stroke", "ipd_puangchompoo", "ipd_obgyn",
+  "ipd_surgery", "ipd_orthopedics", "ipd_rakjai", "ipd_chemotherapy",
+];
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Max-Age": "86400",
+  "Vary": "Origin",
+};
+const MONTH_NAMES = ["ต.ค.", "พ.ย.", "ธ.ค.", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย."];
+
+type User = { departmentId: string; type: string; name: string; role: "group" | "unit" };
+type Indicator = Record<string, any> & { indicatorId: string; resultType: string };
+type MonthlyValue = Record<string, any> & { indicatorId: string; departmentId: string };
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+function messageOf(error: unknown) {
+  return error instanceof Error ? error.message : String(error ?? "เกิดข้อผิดพลาด");
+}
+
+async function sha256(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function rows<T = any>(table: string, configure: (query: any) => any = (q) => q): Promise<T[]> {
+  const result: T[] = [];
+  for (let start = 0; ; start += 1000) {
+    const { data, error } = await configure(db.from(table).select("*")).range(start, start + 999);
+    if (error) throw error;
+    result.push(...(data ?? []));
+    if (!data || data.length < 1000) return result;
+  }
+}
+
+function validYear(value: unknown): number {
+  const year = Number(value);
+  if (!Number.isInteger(year) || year < 2560 || year > 2600) throw new Error("ปีงบประมาณไม่ถูกต้อง");
+  return year;
+}
+
+function validMonth(value: unknown): number {
+  const month = Number(value);
+  if (!Number.isInteger(month) || month < 0 || month > 11) throw new Error("เดือนไม่ถูกต้อง");
+  return month;
+}
+
+function monthList(fiscalYear: number) {
+  const firstYear = fiscalYear - 544;
+  return MONTH_NAMES.map((label, index) => {
+    const gregorianYear = firstYear + (index > 2 ? 1 : 0);
+    const gregorianMonth = index < 3 ? index + 10 : index - 2;
+    return {
+      index,
+      label,
+      year: gregorianYear + 543,
+      key: `${gregorianYear}-${String(gregorianMonth).padStart(2, "0")}`,
+    };
+  });
+}
+
+function camelIndicator(row: any): Indicator {
+  return {
+    indicatorId: row.indicator_id,
+    sourceNumber: row.source_number,
+    dimension: row.dimension,
+    name: row.name,
+    target: row.target,
+    cadence: row.cadence,
+    applicableUnitCount: row.applicable_unit_count,
+    sourceUnitList: row.source_unit_list,
+    sourceNote: row.source_note,
+    groupApplicable: row.group_applicable,
+    resultType: row.result_type,
+    multiplier: Number(row.multiplier) || 1,
+    numeratorDefinition: row.numerator_definition,
+    denominatorDefinition: row.denominator_definition,
+    aggregationRule: row.aggregation_rule,
+    mappingStatus: row.mapping_status,
+    mappingConfidence: Number(row.mapping_confidence) || 0,
+    formulaSourceSheet: row.formula_source_sheet,
+    formulaSourceName: row.formula_source_name,
+    formulaCandidateName: row.formula_candidate_name,
+    active: row.active,
+  };
+}
+
+function camelDepartment(row: any) {
+  return { departmentId: row.department_id, name: row.name, type: row.type, active: row.active, sourceSheet: row.source_sheet };
+}
+
+function camelValue(row: any) {
+  return {
+    indicatorId: row.indicator_id,
+    departmentId: row.department_id,
+    numerator: row.numerator == null ? "" : Number(row.numerator),
+    denominator: row.denominator == null ? "" : Number(row.denominator),
+    calculatedValue: row.calculated_value == null ? "" : Number(row.calculated_value),
+    note: row.note ?? "",
+    updatedBy: row.updated_by,
+    updatedAt: row.updated_at,
+    fiscalYear: row.fiscal_year,
+    monthKey: row.month_key,
+  };
+}
+
+async function authenticated(token: string): Promise<User> {
+  if (!token) throw new Error("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+  const hash = await sha256(token);
+  const { data, error } = await db.from("app_sessions")
+    .select("department_id,expires_at,departments!app_sessions_department_id_fkey(department_id,name,type,active)")
+    .eq("token_hash", hash).maybeSingle();
+  if (error) throw error;
+  const department = Array.isArray(data?.departments) ? data.departments[0] : data?.departments;
+  if (!data || Date.parse(data.expires_at) <= Date.now() || !department || !department.active) {
+    if (data) await db.from("app_sessions").delete().eq("token_hash", hash);
+    throw new Error("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+  }
+  return { departmentId: department.department_id, type: department.type, name: department.name, role: department.type === "GROUP" ? "group" : "unit" };
+}
+
+async function permittedDepartment(user: User, requested?: string) {
+  const departmentId = requested || user.departmentId;
+  if (user.type !== "GROUP" && departmentId !== user.departmentId) throw new Error("ไม่มีสิทธิ์เข้าถึงหน่วยงานนี้");
+  if (user.type === "GROUP" && departmentId !== GROUP_ID) {
+    const { data, error } = await db.from("departments").select("department_id")
+      .eq("department_id", departmentId).eq("active", true).maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error("ไม่พบหน่วยงาน");
+  }
+  return departmentId;
+}
+
+async function indicatorList(user: User) {
+  const indicators = (await rows<any>("indicators", (q) => q.eq("active", true))).map(camelIndicator);
+  if (user.type === "GROUP") return indicators.filter((i) => i.groupApplicable);
+  const links = await rows<any>("indicator_departments", (q) => q.eq("department_id", user.departmentId).eq("active", true));
+  const ids = new Set(links.map((link) => link.indicator_id));
+  return indicators.filter((i) => ids.has(i.indicatorId));
+}
+
+async function login(departmentId: string, pin: string, request: Request) {
+  const { data: config, error: configError } = await db.from("config").select("value").eq("key", "nqa_pin_hash").maybeSingle();
+  if (configError) throw configError;
+  const pinHash = config?.value ?? "";
+  if (!pinHash) throw new Error("ยังไม่ได้ตั้งค่ารหัสผ่านระบบ");
+  const ip = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  const clientKeyHash = await sha256(`${pinHash}:${ip}`);
+  const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const attempts = await rows<any>("login_attempts", (q) => q.eq("client_key_hash", clientKeyHash).gte("attempted_at", cutoff));
+  if (attempts.length >= 8) throw new Error("พยายามเข้าสู่ระบบหลายครั้งเกินไป กรุณารอ 15 นาที");
+
+  const { data: department, error: departmentError } = await db.from("departments")
+    .select("department_id,name,type,active").eq("department_id", departmentId).eq("active", true).maybeSingle();
+  if (departmentError) throw departmentError;
+  if (!department || await sha256(String(pin || "")) !== pinHash) {
+    await db.from("login_attempts").insert({ client_key_hash: clientKeyHash });
+    throw new Error("รหัสผ่านไม่ถูกต้อง");
+  }
+  await db.from("login_attempts").delete().eq("client_key_hash", clientKeyHash);
+  const token = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+  const expiresAt = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
+  const { error } = await db.from("app_sessions").insert({
+    token_hash: await sha256(token), department_id: department.department_id, expires_at: expiresAt,
+  });
+  if (error) throw error;
+  await db.from("app_sessions").delete().lt("expires_at", new Date().toISOString());
+  return { token, departmentId: department.department_id, name: department.name, type: department.type, role: department.type === "GROUP" ? "group" : "unit" };
+}
+
+async function getBootstrap(token: string) {
+  const user = await authenticated(token);
+  const [departments, indicators] = await Promise.all([
+    rows<any>("departments", (q) => q.eq("active", true)),
+    indicatorList(user),
+  ]);
+  return {
+    user, departments: departments.map(camelDepartment), indicators,
+    years: [2570, 2569, 2568, 2567], months: monthList(2570),
+  };
+}
+
+async function getIndicators(token: string) {
+  return indicatorList(await authenticated(token));
+}
+
+async function updateIndicator(token: string, indicatorId: string, patch: Record<string, unknown>) {
+  const user = await authenticated(token);
+  if (user.type !== "GROUP") throw new Error("เฉพาะกลุ่มการพยาบาลที่จัดการนิยามกลางได้");
+  const allowed = ["target", "cadence", "numerator_definition", "denominator_definition", "mapping_status", "aggregation_rule", "active"];
+  const mapped: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    const column = key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+    if (allowed.includes(column)) mapped[column] = value;
+  }
+  const { data, error } = await db.from("indicators").update({ ...mapped, updated_at: new Date().toISOString() })
+    .eq("indicator_id", indicatorId).select("indicator_id").maybeSingle();
+  if (error) throw error;
+  if (!data) throw new Error("ไม่พบตัวชี้วัด");
+  if (mapped.mapping_status || mapped.aggregation_rule) {
+    await db.from("aggregation_rules").upsert({
+      indicator_id: indicatorId, mapping_status: mapped.mapping_status ?? "REVIEW_FORMULA",
+      rule: mapped.aggregation_rule ?? null,
+    }, { onConflict: "indicator_id" });
+  }
+  return { ok: true };
+}
+
+async function getMonthlyEntries(token: string, fiscalYear: unknown, monthIndex: unknown, departmentId?: string) {
+  const user = await authenticated(token);
+  const year = validYear(fiscalYear), month = validMonth(monthIndex), depId = await permittedDepartment(user, departmentId);
+  const monthKey = monthList(year)[month].key;
+  const [allIndicators, links, values] = await Promise.all([
+    rows<any>("indicators", (q) => q.eq("active", true)),
+    rows<any>("indicator_departments", (q) => q.eq("active", true)),
+    rows<any>("monthly_values", (q) => q.eq("fiscal_year", year).eq("month_key", monthKey)),
+  ]);
+  const applicable = depId === GROUP_ID
+    ? allIndicators.filter((i) => i.group_applicable)
+    : allIndicators.filter((i) => links.some((link) => link.department_id === depId && link.indicator_id === i.indicator_id));
+  const map = new Map(values.filter((v) => v.department_id === depId).map((v) => [v.indicator_id, camelValue(v)]));
+  const mapped = new Map(allIndicators.map((i) => [i.indicator_id, camelIndicator(i)]));
+  const result = applicable.map((raw) => {
+    const i = mapped.get(raw.indicator_id)!;
+    const v: any = map.get(i.indicatorId) ?? {};
+    return {
+      ...i, numerator: v.numerator ?? "", denominator: v.denominator ?? "",
+      calculatedValue: v.calculatedValue ?? "", note: v.note ?? "", updatedAt: v.updatedAt ?? "",
+      isAutoDerived: false, sourceCoverage: "",
+    };
+  });
+  if (depId === GROUP_ID) {
+    for (const record of result) {
+      if (record.mappingStatus !== "VERIFIED" || record.resultType === "DIRECT") continue;
+      const applicableLinks = links.filter((link) => link.indicator_id === record.indicatorId);
+      if (!applicableLinks.length) continue;
+      const linked = new Set(applicableLinks.map((link) => link.department_id));
+      const sourceRows = values.filter((v) => v.indicator_id === record.indicatorId && linked.has(v.department_id));
+      if (!sourceRows.length) continue;
+      const numerator = sourceRows.reduce((sum, row) => sum + Number(row.numerator || 0), 0);
+      const denominator = sourceRows.reduce((sum, row) => sum + Number(row.denominator || 0), 0);
+      record.numerator = numerator;
+      record.denominator = record.resultType === "COUNT" ? "" : denominator;
+      record.calculatedValue = record.resultType === "COUNT" ? numerator : denominator ? numerator / denominator * record.multiplier : "";
+      record.isAutoDerived = true;
+      record.sourceCoverage = `${sourceRows.length}/${applicableLinks.length}`;
+      record.note = `ระบบคำนวณจาก ${sourceRows.length} จาก ${applicableLinks.length} หน่วยงาน`;
+    }
+  }
+  return result;
+}
+
+function optionalNumber(value: unknown, label: string): number | "" {
+  if (value === "" || value === null || typeof value === "undefined") return "";
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) throw new Error(`${label} ต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป`);
+  return number;
+}
+
+async function saveMonthlyEntries(token: string, payload: any) {
+  const user = await authenticated(token);
+  const year = validYear(payload?.fiscalYear), month = validMonth(payload?.monthIndex);
+  const departmentId = await permittedDepartment(user, payload?.departmentId);
+  if (!Array.isArray(payload?.entries)) throw new Error("รูปแบบข้อมูลไม่ถูกต้อง");
+  const allowed = new Map((await getMonthlyEntries(token, year, month, departmentId)).map((entry: any) => [entry.indicatorId, entry]));
+  const monthKey = monthList(year)[month].key;
+  const current = await rows<any>("monthly_values", (q) => q.eq("fiscal_year", year).eq("month_key", monthKey).eq("department_id", departmentId));
+  const currentById = new Map(current.map((row) => [row.indicator_id, row]));
+  const values: any[] = [], audits: any[] = [];
+  for (const entry of payload.entries) {
+    const indicator: any = allowed.get(entry.indicatorId);
+    if (!indicator) throw new Error(`ไม่มีสิทธิ์บันทึก ${entry.indicatorId}`);
+    if (departmentId === GROUP_ID && indicator.isAutoDerived) throw new Error(`${indicator.indicatorId} ระบบคำนวณจากข้อมูลหน่วยงานต้นทาง ไม่ต้องบันทึกซ้ำ`);
+    const numerator = optionalNumber(entry.numerator, "ตัวตั้ง"), denominator = optionalNumber(entry.denominator, "ตัวหาร");
+    const isCount = indicator.resultType === "COUNT";
+    const note = String(entry.note || "");
+    if (numerator === "" && denominator === "" && !note.trim()) continue;
+    if (numerator === "" || (!isCount && denominator === "")) throw new Error(`${indicator.indicatorId} กรุณากรอก${numerator === "" ? "ตัวตั้ง" : "ตัวหาร"}`);
+    if (!isCount && Number(denominator) === 0) throw new Error(`${indicator.indicatorId} ตัวหารต้องมากกว่า 0`);
+    const calculatedValue = isCount ? Number(numerator) : Number(numerator) / Number(denominator) * (Number(indicator.multiplier) || 1);
+    const key = [year, monthKey, departmentId, indicator.indicatorId].join("|");
+    const updatedAt = new Date().toISOString();
+    const existing = currentById.get(indicator.indicatorId);
+    const next = {
+      record_key: key, fiscal_year: year, month_key: monthKey, month_index: month,
+      department_id: departmentId, indicator_id: indicator.indicatorId,
+      numerator, denominator: isCount ? null : denominator, calculated_value: calculatedValue,
+      note, updated_by: user.name, updated_at: updatedAt,
+    };
+    values.push(next);
+    audits.push({
+      actor: user.name, department_id: departmentId, fiscal_year: year, month_key: monthKey,
+      indicator_id: indicator.indicatorId, action: existing ? "UPDATE" : "INSERT",
+      old_value: existing ? {
+        numerator: existing.numerator, denominator: existing.denominator,
+        calculated_value: existing.calculated_value, note: existing.note,
+      } : null,
+      new_value: { numerator, denominator: isCount ? "" : denominator, calculatedValue, note },
+      timestamp: updatedAt,
+    });
+  }
+  if (values.length) {
+    const { error: saveError } = await db.from("monthly_values").upsert(values, {
+      onConflict: "fiscal_year,month_key,department_id,indicator_id",
+    });
+    if (saveError) throw saveError;
+    const { error: auditError } = await db.from("audit_log").insert(audits);
+    if (auditError) throw auditError;
+  }
+  return { ok: true, saved: values.length };
+}
+
+async function getReport(token: string, fiscalYear: unknown, scope = "unit", departmentId?: string) {
+  const user = await authenticated(token), year = validYear(fiscalYear);
+  let mode = scope || "unit";
+  let depId = departmentId || user.departmentId;
+  if (user.type !== "GROUP") { mode = "unit"; depId = user.departmentId; }
+  if (mode !== "ipd") depId = await permittedDepartment(user, depId);
+  const [allIndicators, links, allValues] = await Promise.all([
+    rows<any>("indicators", (q) => q.eq("active", true)),
+    rows<any>("indicator_departments", (q) => q.eq("active", true)),
+    rows<any>("monthly_values", (q) => q.eq("fiscal_year", year)),
+  ]);
+  const indicators = allIndicators.map(camelIndicator);
+  const selected = mode === "ipd"
+    ? indicators.filter((i) => links.some((link) => link.indicator_id === i.indicatorId && IPD_IDS.includes(link.department_id)))
+    : depId === GROUP_ID
+    ? indicators.filter((i) => i.groupApplicable)
+    : indicators.filter((i) => links.some((link) => link.department_id === depId && link.indicator_id === i.indicatorId));
+  const months = monthList(year);
+  const reportRows = selected.map((indicator) => {
+    const relevant = mode === "ipd" ? links.filter((link) => link.indicator_id === indicator.indicatorId && IPD_IDS.includes(link.department_id)) : [];
+    const monthly = months.map((month) => {
+      if (mode !== "ipd") {
+        const value = allValues.find((row) => row.department_id === depId && row.indicator_id === indicator.indicatorId && row.month_key === month.key);
+        return value ? { value: Number(value.calculated_value), numerator: Number(value.numerator), denominator: Number(value.denominator), status: "reported" } : null;
+      }
+      const values = allValues.filter((row) => row.month_key === month.key && row.indicator_id === indicator.indicatorId && relevant.some((link) => link.department_id === row.department_id));
+      if (!values.length || indicator.mappingStatus !== "VERIFIED") return null;
+      if (indicator.resultType === "COUNT") return {
+        value: values.reduce((sum, row) => sum + Number(row.numerator || 0), 0),
+        status: values.length === relevant.length ? "reported" : "partial", coverage: values.length, total: relevant.length,
+      };
+      const numerator = values.reduce((sum, row) => sum + Number(row.numerator || 0), 0);
+      const denominator = values.reduce((sum, row) => sum + Number(row.denominator || 0), 0);
+      return denominator ? {
+        value: numerator / denominator * (Number(indicator.multiplier) || 1), numerator, denominator,
+        status: values.length === relevant.length ? "reported" : "partial", coverage: values.length, total: relevant.length,
+      } : null;
+    });
+    const present = monthly.filter(Boolean) as any[];
+    let total: number | "" = "";
+    if (indicator.resultType === "COUNT") total = present.reduce((sum, value) => sum + value.value, 0);
+    else if (present.length && indicator.mappingStatus === "VERIFIED" && indicator.resultType !== "DIRECT") {
+      const numerator = present.reduce((sum, value) => sum + Number(value.numerator || 0), 0);
+      const denominator = present.reduce((sum, value) => sum + Number(value.denominator || 0), 0);
+      total = denominator ? numerator / denominator * (Number(indicator.multiplier) || 1) : "";
+    } else if (present.length) total = present[present.length - 1].value;
+    return {
+      indicatorId: indicator.indicatorId, name: indicator.name, target: indicator.target,
+      resultType: indicator.resultType, mappingStatus: indicator.mappingStatus, months: monthly,
+      total, sourceCount: relevant.length,
+    };
+  });
+  return { fiscalYear: year, scope: mode, departmentId: depId, months, rows: reportRows };
+}
+
+async function exportReport(token: string, fiscalYear: unknown, scope?: string, departmentId?: string) {
+  const report = await getReport(token, fiscalYear, scope, departmentId);
+  const data = [
+    ["รหัสตัวชี้วัด", "ชื่อตัวชี้วัด", "เกณฑ์", ...report.months.map((month) => month.label), "รวม / สรุป", "สถานะสูตร"],
+    ...report.rows.map((row: any) => [row.indicatorId, row.name, row.target ?? "", ...row.months.map((month: any) => month?.value ?? ""), row.total, row.mappingStatus]),
+  ];
+  const workbook = XLSX.utils.book_new();
+  const worksheet = XLSX.utils.aoa_to_sheet(data);
+  worksheet["!freeze"] = { xSplit: 3, ySplit: 1 };
+  worksheet["!cols"] = [{ wch: 16 }, { wch: 55 }, { wch: 20 }, ...Array(12).fill({ wch: 12 }), { wch: 18 }, { wch: 20 }];
+  XLSX.utils.book_append_sheet(workbook, worksheet, "NQA Report");
+  const base64 = XLSX.write(workbook, { type: "base64", bookType: "xlsx" });
+  return {
+    fileName: `NQA_${report.fiscalYear}_${report.scope}.xlsx`,
+    mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    base64,
+  };
+}
+
+async function dispatch(action: string, args: any[], request: Request) {
+  if (action === "login") return await login(String(args[0] ?? ""), String(args[1] ?? ""), request);
+  const token = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || "";
+  if (action === "logout") {
+    const hash = await sha256(token);
+    await db.from("app_sessions").delete().eq("token_hash", hash);
+    return true;
+  }
+  switch (action) {
+    case "getBootstrap": return await getBootstrap(token);
+    case "getIndicators": return await getIndicators(token);
+    case "updateIndicator": return await updateIndicator(token, args[1], args[2]);
+    case "getMonthlyEntries": return await getMonthlyEntries(token, args[1], args[2], args[3]);
+    case "saveMonthlyEntries": return await saveMonthlyEntries(token, args[1]);
+    case "getReport": return await getReport(token, args[1], args[2], args[3]);
+    case "exportReport": return await exportReport(token, args[1], args[2], args[3]);
+    default: throw new Error("ไม่รองรับคำสั่งนี้");
+  }
+}
+
+Deno.serve(async (request: Request) => {
+  if (request.method === "OPTIONS") return new Response("ok", { headers: CORS_HEADERS });
+  if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+  const origin = request.headers.get("Origin");
+  if (origin && origin !== "https://itnurse-swdcph.github.io" && origin !== "http://127.0.0.1:8765" && origin !== "http://localhost:8765") {
+    return json({ error: "Origin not allowed" }, 403);
+  }
+  try {
+    const body = await request.json();
+    const result = await dispatch(String(body?.action ?? ""), Array.isArray(body?.args) ? body.args : [], request);
+    return json({ result });
+  } catch (error) {
+    const message = messageOf(error);
+    const status = /เซสชันหมดอายุ|รหัสผ่านไม่ถูกต้อง|พยายามเข้าสู่ระบบหลายครั้ง|ไม่มีสิทธิ์/.test(message) ? 401 : 400;
+    return json({ error: message }, status);
+  }
+});
