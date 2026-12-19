@@ -181,11 +181,11 @@ async function saveStaffCost(token: string, payload: any) {
   return { ok: true, ...progress, sharedScopeId };
 }
 
-async function getStaffCostSummary(token: string, fiscalYear: unknown, monthIndex: unknown) {
+async function getStaffCostSummary(token: string, fiscalYear: unknown, monthIndex: unknown, refreshIndicators = true) {
   const user = await authenticated(token);
   if (user.type !== "GROUP") throw new Error("เฉพาะกลุ่มการพยาบาลที่ดูยอดรวมได้");
   const year = validYear(fiscalYear), month = validMonth(monthIndex);
-  await refreshNqa009Group(token, year, month);
+  if (refreshIndicators) await refreshNqa009Group(token, year, month);
   const rosterSummary = await callPersonnel("summary", token);
   const roster = new Map((rosterSummary.departments || []).map((entry: any) => [entry.departmentId, entry]));
   const monthKey = costMonth(year, month).monthKey;
@@ -452,10 +452,10 @@ async function updateIndicator(token: string, indicatorId: string, patch: Record
   return { ok: true };
 }
 
-async function getMonthlyEntries(token: string, fiscalYear: unknown, monthIndex: unknown, departmentId?: string) {
+async function getMonthlyEntries(token: string, fiscalYear: unknown, monthIndex: unknown, departmentId?: string, refreshIndicators = true) {
   const user = await authenticated(token);
   const year = validYear(fiscalYear), month = validMonth(monthIndex), depId = await permittedDepartment(user, departmentId);
-  if (depId === GROUP_ID) await refreshNqa009Group(token, year, month);
+  if (depId === GROUP_ID && refreshIndicators) await refreshNqa009Group(token, year, month);
   const monthKey = monthList(year)[month].key;
   const [allIndicators, links, values] = await Promise.all([
     rows<any>("indicators", (q) => q.eq("active", true)),
@@ -700,11 +700,11 @@ async function dispatch(action: string, args: any[], request: Request) {
     case "getBootstrap": return await getBootstrap(token);
     case "getIndicators": return await getIndicators(token);
     case "updateIndicator": return await updateIndicator(token, args[1], args[2]);
-    case "getMonthlyEntries": return await getMonthlyEntries(token, args[1], args[2], args[3]);
+    case "getMonthlyEntries": return await getMonthlyEntries(token, args[1], args[2], args[3], args[4]);
     case "saveMonthlyEntries": return await saveMonthlyEntries(token, args[1]);
     case "getStaffCosts": return await getStaffCosts(token, args[1], args[2]);
     case "saveStaffCost": return await saveStaffCost(token, args[1]);
-    case "getStaffCostSummary": return await getStaffCostSummary(token, args[1], args[2]);
+    case "getStaffCostSummary": return await getStaffCostSummary(token, args[1], args[2], args[3]);
     case "getReport": return await getReport(token, args[1], args[2], args[3]);
     case "exportReport": return await exportReport(token, args[1], args[2], args[3]);
     default: throw new Error("ไม่รองรับคำสั่งนี้");
