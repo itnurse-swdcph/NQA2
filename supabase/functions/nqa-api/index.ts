@@ -212,6 +212,57 @@ async function getStaffCostSummary(token: string, fiscalYear: unknown, monthInde
   return { fiscalYear: year, monthIndex: month, fields: COST_FIELDS.map((id) => ({ id, label: COST_LABELS[id] })), departments: reports, totals: fieldsTotal(uniqueEntries), completeDepartments: reports.filter((row) => row.complete).length, departmentCount: reports.length };
 }
 
+async function getStaffCostYearSummary(token: string, fiscalYear: unknown, selectedMonth: unknown, refreshIndicators = true) {
+  const user = await authenticated(token);
+  if (user.type !== "GROUP") throw new Error("เฉพาะกลุ่มการพยาบาลที่ดูยอดรวมได้");
+  const year = validYear(fiscalYear), selected = validMonth(selectedMonth);
+  if (refreshIndicators) await refreshNqa009Group(token, year, selected);
+  const [rosterSummary, stored, departments] = await Promise.all([
+    callPersonnel("summary", token),
+    rows<any>("staff_cost_entries", (q) => q.eq("fiscal_year", year)),
+    rows<any>("departments", (q) => q.eq("active", true)),
+  ]);
+  const roster = new Map((rosterSummary.departments || []).map((entry: any) => [entry.departmentId, entry]));
+  const fieldsTotal = (entries: any[]) => Object.fromEntries(COST_FIELDS.map((field) => [field, entries.reduce((sum, row) => sum + Number(row[field] || 0), 0)]));
+  const uniqueByMonthScope = new Map<string, any[]>();
+  for (const row of stored) {
+    const key = `${row.month_key}|${row.department_id}`;
+    uniqueByMonthScope.set(key, [...(uniqueByMonthScope.get(key) || []), row]);
+  }
+  const monthly = monthList(year).map((month) => {
+    const entries = [...uniqueByMonthScope.entries()].filter(([key]) => key.startsWith(`${month.key}|`)).flatMap(([, rows]) => rows);
+    const monthGroups = new Map<string, any[]>();
+    for (const row of entries) monthGroups.set(row.department_id, [...(monthGroups.get(row.department_id) || []), row]);
+    const eligibleDepartments = departments.filter((department) => department.type !== "GROUP");
+    const reports = eligibleDepartments.map((department) => {
+      const source: any = roster.get(department.department_id) || {};
+      const scope = source.sharedScopeId || department.department_id;
+      const values = monthGroups.get(scope) || [], staffCount = Number(source.count || 0);
+      return { departmentId: department.department_id, complete: Boolean(source.mapped) && staffCount > 0 && values.length >= staffCount };
+    });
+    const totals = fieldsTotal(entries);
+    const totalAmount = COST_FIELDS.reduce((sum, field) => sum + Number(totals[field] || 0), 0);
+    return { monthIndex: month.index, monthKey: month.key, label: month.label, totals, totalAmount,
+      completeDepartments: reports.filter((row) => row.complete).length, departmentCount: reports.length };
+  });
+  const departmentReports = departments.filter((department) => department.type !== "GROUP").map((department) => {
+    const source: any = roster.get(department.department_id) || {};
+    const sharedScopeId = source.sharedScopeId || department.department_id;
+    const staffCount = Number(source.count || 0);
+    const departmentMonths = monthList(year).map((month) => {
+      const entries = stored.filter((row) => row.month_key === month.key && row.department_id === sharedScopeId);
+      return { enteredCount: entries.length, staffCount, complete: Boolean(source.mapped) && staffCount > 0 && entries.length >= staffCount, totals: fieldsTotal(entries) };
+    });
+    const annualRows = stored.filter((row) => row.department_id === sharedScopeId);
+    return { departmentId: department.department_id, departmentName: department.name, sharedScopeId,
+      mapped: Boolean(source.mapped), staffCount, months: departmentMonths, totals: fieldsTotal(annualRows) };
+  });
+  const annualEntries = [...uniqueByMonthScope.values()].flat();
+  const totals = fieldsTotal(annualEntries);
+  return { fiscalYear: year, selectedMonth: selected, fields: COST_FIELDS.map((id) => ({ id, label: COST_LABELS[id] })),
+    monthly, departments: departmentReports, totals, totalAmount: COST_FIELDS.reduce((sum, field) => sum + Number(totals[field] || 0), 0) };
+}
+
 function monthList(fiscalYear: number) {
   const firstYear = fiscalYear - 544;
   return MONTH_NAMES.map((label, index) => {
@@ -421,8 +472,26 @@ async function getBootstrap(token: string) {
   };
 }
 
-async function getIndicators(token: string) {
-  return indicatorList(await authenticated(token));
+async function getIndicators(token: string, view = "scope", fiscalYear?: unknown, monthIndex?: unknown) {
+  const user = await authenticated(token);
+  if (user.type !== "GROUP" || view !== "all") return indicatorList(user);
+  const [rawIndicators, links, departments] = await Promise.all([
+    rows<any>("indicators", (q) => q.eq("active", true)),
+    rows<any>("indicator_departments", (q) => q.eq("active", true)),
+    rows<any>("departments", (q) => q.eq("active", true)),
+  ]);
+  const names = new Map(departments.filter((department) => department.type !== "GROUP").map((department) => [department.department_id, department.name]));
+  const year = validYear(fiscalYear ?? 2570), month = validMonth(monthIndex ?? 0), monthKey = monthList(year)[month].key;
+  const itemRows = await rows<any>("monthly_values", (q) => q.eq("fiscal_year", year).eq("month_key", monthKey));
+  return rawIndicators.filter((row) => row.group_applicable || links.some((link) => link.indicator_id === row.indicator_id && link.department_id !== GROUP_ID))
+    .map((row) => {
+      const applicableDepartments = [...new Set(links.filter((link) => link.indicator_id === row.indicator_id && link.department_id !== GROUP_ID).map((link) => names.get(link.department_id)).filter(Boolean))];
+      const departmentLists = ["NQA-001", "NQA-002"].includes(row.indicator_id) ? itemRows
+        .filter((value) => value.indicator_id === row.indicator_id && value.department_id !== GROUP_ID)
+        .map((value) => ({ departmentName: names.get(value.department_id) || value.department_id, items: parseIndicatorSubitems(value.note)?.map((item: any) => String(item.name || "")).filter(Boolean) || [] }))
+        .filter((entry) => entry.items.length) : [];
+      return { ...camelIndicator(row), applicableDepartments, departmentLists };
+    });
 }
 
 async function updateIndicator(token: string, indicatorId: string, patch: Record<string, unknown>) {
@@ -581,13 +650,35 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
   const indicators = allIndicators.map(camelIndicator);
   const selected = mode === "ipd"
     ? indicators.filter((i) => links.some((link) => link.indicator_id === i.indicatorId && IPD_IDS.includes(link.department_id)))
+    : mode === "all" && depId === GROUP_ID
+    ? indicators.filter((i) => i.groupApplicable || links.some((link) => link.indicator_id === i.indicatorId && link.department_id !== GROUP_ID))
     : depId === GROUP_ID
     ? indicators.filter((i) => i.groupApplicable)
     : indicators.filter((i) => links.some((link) => link.department_id === depId && link.indicator_id === i.indicatorId));
   const months = monthList(year);
   const reportRows = selected.map((indicator) => {
-    const relevant = mode === "ipd" ? links.filter((link) => link.indicator_id === indicator.indicatorId && IPD_IDS.includes(link.department_id)) : [];
+    const relevant = mode === "ipd"
+      ? links.filter((link) => link.indicator_id === indicator.indicatorId && IPD_IDS.includes(link.department_id))
+      : mode === "all" && depId === GROUP_ID
+      ? links.filter((link) => link.indicator_id === indicator.indicatorId && link.department_id !== GROUP_ID)
+      : [];
     const monthly = months.map((month) => {
+      if (mode === "all" && depId === GROUP_ID) {
+        if (indicator.groupApplicable) {
+          const derived = deriveGroupValue(indicator, relevant, allValues, month.key);
+          if (derived) return { ...derived };
+          const groupValue = allValues.find((row) => row.department_id === GROUP_ID && row.indicator_id === indicator.indicatorId && row.month_key === month.key);
+          if (groupValue) return { value: groupValue.calculated_value == null ? null : Number(groupValue.calculated_value), numerator: Number(groupValue.numerator), denominator: Number(groupValue.denominator), status: groupValue.calculated_value == null ? "empty" : "reported" };
+        }
+        if (!indicator.groupApplicable && relevant.length) {
+          const values = allValues.filter((row) => row.month_key === month.key && row.indicator_id === indicator.indicatorId && relevant.some((link) => link.department_id === row.department_id));
+          if (!values.length || indicator.mappingStatus !== "VERIFIED") return values.length ? { value: null, status: "review" } : null;
+          if (values.length < relevant.length) return { value: null, status: "partial", coverage: values.length, total: relevant.length };
+          if (indicator.resultType === "COUNT") return { value: values.reduce((sum, row) => sum + Number(row.numerator || 0), 0), status: "reported", coverage: values.length, total: relevant.length };
+          const numerator = values.reduce((sum, row) => sum + Number(row.numerator || 0), 0), denominator = values.reduce((sum, row) => sum + Number(row.denominator || 0), 0);
+          return denominator ? { value: numerator / denominator * indicatorMultiplier(indicator), numerator, denominator, status: "reported", coverage: values.length, total: relevant.length } : { value: null, status: "review" };
+        }
+      }
       if (mode !== "ipd") {
         if (depId === GROUP_ID) {
           const derived = deriveGroupValue(indicator, links.filter((link) => link.indicator_id === indicator.indicatorId), allValues, month.key);
@@ -631,6 +722,8 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
   const departmentNames = new Map(departments.map((department) => [department.department_id, department.name]));
   const detailDepartments = mode === "ipd"
     ? new Set(IPD_IDS)
+    : mode === "all" && depId === GROUP_ID
+    ? new Set(links.filter((link) => ["NQA-001", "NQA-002"].includes(link.indicator_id) && link.department_id !== GROUP_ID).map((link) => link.department_id).concat(indicators.some((indicator) => indicator.groupApplicable && ["NQA-001", "NQA-002"].includes(indicator.indicatorId)) ? [GROUP_ID] : []))
     : depId === GROUP_ID
     ? new Set(links.filter((link) => ["NQA-001", "NQA-002"].includes(link.indicator_id)).map((link) => link.department_id))
     : new Set([depId]);
@@ -698,13 +791,14 @@ async function dispatch(action: string, args: any[], request: Request) {
   }
   switch (action) {
     case "getBootstrap": return await getBootstrap(token);
-    case "getIndicators": return await getIndicators(token);
+    case "getIndicators": return await getIndicators(token, args[1], args[2], args[3]);
     case "updateIndicator": return await updateIndicator(token, args[1], args[2]);
     case "getMonthlyEntries": return await getMonthlyEntries(token, args[1], args[2], args[3], args[4]);
     case "saveMonthlyEntries": return await saveMonthlyEntries(token, args[1]);
     case "getStaffCosts": return await getStaffCosts(token, args[1], args[2]);
     case "saveStaffCost": return await saveStaffCost(token, args[1]);
     case "getStaffCostSummary": return await getStaffCostSummary(token, args[1], args[2], args[3]);
+    case "getStaffCostYearSummary": return await getStaffCostYearSummary(token, args[1], args[2], args[3]);
     case "getReport": return await getReport(token, args[1], args[2], args[3]);
     case "exportReport": return await exportReport(token, args[1], args[2], args[3]);
     default: throw new Error("ไม่รองรับคำสั่งนี้");
