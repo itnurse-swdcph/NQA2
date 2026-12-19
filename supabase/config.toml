@@ -9,3 +9,9 @@ entrypoint = "./functions/nqa-api/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/nqa-api/*.html" ]
+
+[functions.nqa-personnel]
+enabled = true
+verify_jwt = false
+# This function validates the NQA session inside the handler before returning data.
+entrypoint = "./functions/nqa-personnel/index.ts"
