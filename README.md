@@ -1,21 +1,33 @@
 # NQA · Nursing Quality Assurance
 
-Static, interactive UI prototype for the nursing quality indicator system at Somdet Phra Yuppharat Sawang Daen Din Hospital.
+Modern monthly indicator entry and reporting for the Nursing Mission of Somdet Phra Yuppharat Sawang Daen Din Hospital.
 
-## Preview
+## Architecture
 
-Open `index.html` in a modern browser. The screens demonstrate the unit selector, overview, monthly entry, indicator catalog, and monthly report. The report download is a CSV demonstration; this page is not connected to Google Sheets and does not save or authenticate data.
+- **Frontend:** static `index.html` and `config.js`, deployed from this repository with GitHub Pages.
+- **Backend:** Google Apps Script in `apps-script/Code.gs`; serves the in-script UI and a form-post bridge for GitHub Pages.
+- **Database:** the private Google Sheet selected in Apps Script Script Properties. The workbook’s original tabs stay inside that spreadsheet; normalized app tabs are created by `setupNQADatabase()`.
+- **Catalog:** built server-side from the private workbook tabs. Indicator and department data are intentionally not committed to this public repository.
 
-Prototype values are fabricated for layout demonstration. The attached source workbook was used to understand the indicator catalog structure; no patient data is included. The demo login accepts any non-empty value so no shared credential is embedded in this public repository.
+The browser interface collects monthly numerator and denominator values, shows each definition, and calculates the result. The backend checks the selected department, saves one record per fiscal-year/month/department/indicator, and appends an audit event. FY2570 is Oct 2026–Sep 2027. Group reports include unit views and an IPD-only rollup over the requested 12 IPD units.
 
-## Product and implementation plan
+## Setup
 
-See [docs/system-plan.md](docs/system-plan.md) for the source workbook mapping, fiscal-year model, proposed Google Sheets tables, Apps Script service boundaries, IPD aggregation rules, access model, and phased delivery plan.
+1. In Apps Script **Project Settings → Script Properties**, set `NQA_SPREADSHEET_ID` and `NQA_PIN_HASH`. The PIN hash is generated server-side; keep both properties out of GitHub.
+2. Keep the source workbook tabs and normalized database tabs together in the configured spreadsheet, then run `setupNQADatabase()` once. The function creates missing tabs and imports 108 indicators and their unit mappings from the private source workbook tabs.
+3. Deploy the Apps Script project as a web app. Set the deployment audience to the hospital’s approved access policy.
+4. Put the deployed `/exec` URL in `config.js` as `gasWebAppUrl`.
+5. Enable GitHub Pages for the repository with **GitHub Actions**. The workflow in `.github/workflows/pages.yml` publishes the static frontend.
 
-## Proposed stack
+Do not commit the source workbook, normalized catalog, PIN, PIN hash, or Script Properties. The public GitHub repository contains application source only.
 
-- Front end: static HTML/CSS/JavaScript served through GitHub Pages.
-- API and spreadsheet store: Google Apps Script web app + Google Sheets.
-- Reports: server-side report generation from normalized records, exported as `.xlsx`.
+## Repository files
 
-The current repository is a design prototype. It does not yet contain the production Apps Script integration or a populated operational database.
+- `index.html` — GitHub Pages interface
+- `config.js` — Apps Script web app URL; leave empty until deployment is approved
+- `apps-script/Code.gs` — spreadsheet schema, catalog import, API, monthly upsert, audit log, group aggregation, and `.xlsx` export
+- `apps-script/Index.html` — optional Apps Script-hosted interface
+- `.github/workflows/pages.yml` — GitHub Pages deployment
+- `docs/system-plan.md` — data and operational notes
+
+The Apps Script backend and sheet schema have been installed in the linked project and spreadsheet. Public web deployment is pending the owner’s choice of who may access the web app.
