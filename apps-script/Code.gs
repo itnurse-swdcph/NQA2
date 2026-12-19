@@ -181,10 +181,10 @@ function saveMonthlyEntries(token, payload) {
   const year=validYear_(payload.fiscalYear), month=validMonth_(payload.monthIndex), depId=authorizedDepartment_(user,payload.departmentId);
   if (!Array.isArray(payload.entries)) throw new Error('รูปแบบข้อมูลไม่ถูกต้อง');
   const allowed=new Map(getMonthlyEntries(token,year,month,depId).map(i=>[i.indicatorId,i]));
-  const ss=SpreadsheetApp.openById(spreadsheetId_()), sh=ss.getSheetByName('MonthlyValues'), rows=sh.getDataRange().getValues(), keyToRow=new Map();
-  for(let r=1;r<rows.length;r++) keyToRow.set(String(rows[r][0]),r+1);
   const lock=LockService.getScriptLock(); lock.waitLock(20000);
   try {
+    const ss=SpreadsheetApp.openById(spreadsheetId_()), sh=ss.getSheetByName('MonthlyValues'), rows=sh.getDataRange().getValues(), keyToRow=new Map();
+    for(let r=1;r<rows.length;r++) keyToRow.set(String(rows[r][0]),r+1);
     const writes=[], audits=[];
     payload.entries.forEach(e=>{
       const ind=allowed.get(e.indicatorId); if(!ind) throw new Error('ไม่มีสิทธิ์บันทึก '+e.indicatorId);
