@@ -230,6 +230,9 @@ function isScheduledThisMonth(cadence: unknown, monthIndex: number): boolean {
   const text = String(cadence ?? "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!text) return true;
   if (/รายเดือน|monthly/.test(text)) return true;
+  if (/(?:1\s*ปี|ปีละครั้ง|ปีละ\s*1)/.test(text)) return monthIndex === 11;
+  const date = text.match(/\b\d{4}-(0[1-9]|1[0-2])-\d{2}\b/);
+  if (date) return (Number(date[1]) + 2) % 12 === monthIndex;
   const explicit: number[] = [];
   CALENDAR_MONTHS.forEach((month, calendarIndex) => {
     const short = month.replaceAll(".", "\\.");
@@ -238,7 +241,6 @@ function isScheduledThisMonth(cadence: unknown, monthIndex: number): boolean {
   const dateMatch = text.match(/(?:^|\D)(\d{1,2})\s*ก\.?ย\.?/);
   if (dateMatch) explicit.push(11);
   if (explicit.length) return explicit.includes(monthIndex);
-  if (/(?:1\s*ปี|ปีละครั้ง|ปีละ\s*1)/.test(text)) return monthIndex === 11;
   if (/รอบสำรวจ/.test(text)) return false;
   return true;
 }
@@ -621,6 +623,7 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
     } else if (present.length) total = present[present.length - 1].value;
     return {
       indicatorId: indicator.indicatorId, name: indicator.name, target: indicator.target,
+      cadence: indicator.cadence, sourceNumber: indicator.sourceNumber,
       resultType: indicator.resultType, mappingStatus: indicator.mappingStatus, months: monthly,
       total, sourceCount: relevant.length,
     };
@@ -644,9 +647,21 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
 
 async function exportReport(token: string, fiscalYear: unknown, scope?: string, departmentId?: string) {
   const report = await getReport(token, fiscalYear, scope, departmentId);
+  const year = validYear(fiscalYear);
+  const currentParts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Bangkok", year: "numeric", month: "2-digit" }).formatToParts(new Date());
+  const currentYear = Number(currentParts.find((part) => part.type === "year")?.value);
+  const currentMonth = Number(currentParts.find((part) => part.type === "month")?.value);
+  const monthCell = (row: any, value: any, monthIndex: number) => {
+    if (value && value.value !== null && typeof value.value !== "undefined" && !["waiting", "partial", "empty", "review"].includes(value.status)) return value.value;
+    if (!isScheduledThisMonth(row.cadence, monthIndex)) return "";
+    const calendarMonth = (monthIndex + 9) % 12 + 1;
+    const calendarYear = year - 544 + (monthIndex >= 3 ? 1 : 0);
+    if (calendarYear * 12 + calendarMonth > currentYear * 12 + currentMonth) return "รอถึงรอบ";
+    return value?.status === "review" ? "ตรวจสอบสูตร" : `ยังไม่บันทึก · ${report.months[monthIndex]?.label ?? ""}`;
+  };
   const data = [
     ["รหัสตัวชี้วัด", "ชื่อตัวชี้วัด", "เกณฑ์", ...report.months.map((month) => month.label), "รวม / สรุป", "สถานะสูตร"],
-    ...report.rows.map((row: any) => [row.indicatorId, row.name, row.target ?? "", ...row.months.map((month: any) => month?.value ?? ""), row.total, row.mappingStatus]),
+    ...report.rows.map((row: any) => [row.indicatorId, row.name, row.target ?? "", ...row.months.map((month: any, monthIndex: number) => monthCell(row, month, monthIndex)), row.total, row.mappingStatus]),
   ];
   const workbook = XLSX.utils.book_new();
   const worksheet = XLSX.utils.aoa_to_sheet(data);
