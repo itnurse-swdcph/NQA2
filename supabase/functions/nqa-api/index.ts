@@ -425,10 +425,10 @@ async function permittedDepartment(user: User, requested?: string) {
 
 async function indicatorList(user: User) {
   const indicators = (await rows<any>("indicators", (q) => q.eq("active", true))).map(camelIndicator);
-  if (user.type === "GROUP") return indicators.filter((i) => i.groupApplicable);
+  if (user.type === "GROUP") return indicators.filter((i) => i.groupApplicable).sort((a, b) => a.indicatorId.localeCompare(b.indicatorId, "en", { numeric: true }));
   const links = await rows<any>("indicator_departments", (q) => q.eq("department_id", user.departmentId).eq("active", true));
   const ids = new Set(links.map((link) => link.indicator_id));
-  return indicators.filter((i) => ids.has(i.indicatorId));
+  return indicators.filter((i) => ids.has(i.indicatorId)).sort((a, b) => a.indicatorId.localeCompare(b.indicatorId, "en", { numeric: true }));
 }
 
 async function login(departmentId: string, pin: string, request: Request) {
@@ -491,7 +491,7 @@ async function getIndicators(token: string, view = "scope", fiscalYear?: unknown
         .map((value) => ({ departmentName: names.get(value.department_id) || value.department_id, items: parseIndicatorSubitems(value.note)?.map((item: any) => String(item.name || "")).filter(Boolean) || [] }))
         .filter((entry) => entry.items.length) : [];
       return { ...camelIndicator(row), applicableDepartments, departmentLists };
-    });
+    }).sort((a, b) => a.indicatorId.localeCompare(b.indicatorId, "en", { numeric: true }));
 }
 
 async function updateIndicator(token: string, indicatorId: string, patch: Record<string, unknown>) {
@@ -655,6 +655,7 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
     : depId === GROUP_ID
     ? indicators.filter((i) => i.groupApplicable)
     : indicators.filter((i) => links.some((link) => link.department_id === depId && link.indicator_id === i.indicatorId));
+  selected.sort((a, b) => a.indicatorId.localeCompare(b.indicatorId, "en", { numeric: true }));
   const months = monthList(year);
   const reportRows = selected.map((indicator) => {
     const relevant = mode === "ipd"
