@@ -1,0 +1,7 @@
+# Local-only source data and staging helpers. Keep indicator workbook data out of the public repo.
+apps-script/Catalog.gs
+apps-script/catalog.json
+apps-script/staging/
+apps-script/stage-code.html
+apps-script/stage-index.html
+scripts/extract_catalog.py
