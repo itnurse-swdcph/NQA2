@@ -21,6 +21,7 @@ const CORS_HEADERS = {
   "Vary": "Origin",
 };
 const MONTH_NAMES = ["ต.ค.", "พ.ย.", "ธ.ค.", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย."];
+const CALENDAR_MONTHS = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
 
 type User = { departmentId: string; type: string; name: string; role: "group" | "unit" };
 type Indicator = Record<string, any> & { indicatorId: string; resultType: string };
@@ -76,6 +77,64 @@ function monthList(fiscalYear: number) {
       key: `${gregorianYear}-${String(gregorianMonth).padStart(2, "0")}`,
     };
   });
+}
+
+function isScheduledThisMonth(cadence: unknown, monthIndex: number): boolean {
+  const text = String(cadence ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!text) return true;
+  if (/รายเดือน|monthly/.test(text)) return true;
+  const explicit: number[] = [];
+  CALENDAR_MONTHS.forEach((month, calendarIndex) => {
+    const short = month.replaceAll(".", "\\.");
+    if (new RegExp(short).test(text)) explicit.push((calendarIndex + 3) % 12);
+  });
+  const dateMatch = text.match(/(?:^|\D)(\d{1,2})\s*ก\.?ย\.?/);
+  if (dateMatch) explicit.push(11);
+  if (explicit.length) return explicit.includes(monthIndex);
+  if (/1\s*ปี|ปีละ|รอบสำรวจ/.test(text)) return false;
+  return true;
+}
+
+function explicitAggregationMode(indicator: Indicator): "COUNT_PASSING_UNITS" | "SUM_INPUTS" | "WEIGHTED_RATE" | "MANUAL" | "" {
+  const rule = String(indicator.aggregationRule ?? "").trim().toUpperCase();
+  if (["COUNT_PASSING_UNITS", "SUM_INPUTS", "WEIGHTED_RATE", "MANUAL"].includes(rule)) return rule as any;
+  return "";
+}
+
+function meetsTarget(value: number, target: unknown): boolean | null {
+  const text = String(target ?? "").replace(/\s/g, "").replace(/,/g, "");
+  let match = text.match(/^(?:≥|>=)(-?\d+(?:\.\d+)?)$/);
+  if (match) return value >= Number(match[1]);
+  match = text.match(/^(?:≤|<=)(-?\d+(?:\.\d+)?)$/);
+  if (match) return value <= Number(match[1]);
+  match = text.match(/^>(-?\d+(?:\.\d+)?)$/);
+  if (match) return value > Number(match[1]);
+  match = text.match(/^<(-?\d+(?:\.\d+)?)$/);
+  if (match) return value < Number(match[1]);
+  match = text.match(/^=(-?\d+(?:\.\d+)?)$/);
+  if (match) return value === Number(match[1]);
+  return null;
+}
+
+function deriveGroupValue(indicator: Indicator, applicableLinks: any[], allValues: any[], monthKey: string) {
+  const mode = explicitAggregationMode(indicator);
+  if (!applicableLinks.length || mode === "MANUAL" || indicator.mappingStatus !== "VERIFIED" || indicator.resultType === "DIRECT") return null;
+  const departments = new Set(applicableLinks.map((link) => link.department_id));
+  const sourceRows = allValues.filter((row) => row.month_key === monthKey && row.indicator_id === indicator.indicatorId && departments.has(row.department_id));
+  const base: any = { coverage: sourceRows.length, total: applicableLinks.length, sourceCoverage: `${sourceRows.length}/${applicableLinks.length}` };
+  if (sourceRows.length < applicableLinks.length) return { ...base, status: "waiting", value: null, numerator: "", denominator: "", calculatedValue: "" };
+  if (mode === "COUNT_PASSING_UNITS") {
+    const passed = sourceRows.map((row) => meetsTarget(Number(row.calculated_value), indicator.target));
+    if (passed.some((value) => value === null)) return { ...base, status: "review", value: null, numerator: "", denominator: "", calculatedValue: "" };
+    const numerator = passed.filter(Boolean).length, denominator = applicableLinks.length;
+    const value = numerator / denominator * (Number(indicator.multiplier) || 100);
+    return { ...base, status: "reported", numerator, denominator, calculatedValue: value, value };
+  }
+  const numerator = sourceRows.reduce((sum, row) => sum + Number(row.numerator || 0), 0);
+  if (indicator.resultType === "COUNT") return { ...base, status: "reported", numerator, denominator: "", calculatedValue: numerator, value: numerator };
+  const denominator = sourceRows.reduce((sum, row) => sum + Number(row.denominator || 0), 0);
+  const value = denominator ? numerator / denominator * (Number(indicator.multiplier) || 1) : null;
+  return { ...base, status: value === null ? "review" : "reported", numerator, denominator, calculatedValue: value ?? "", value };
 }
 
 function camelIndicator(row: any): Indicator {
@@ -212,6 +271,11 @@ async function updateIndicator(token: string, indicatorId: string, patch: Record
     const column = key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
     if (allowed.includes(column)) mapped[column] = value;
   }
+  if (typeof mapped.aggregation_rule === "string") {
+    const mode = mapped.aggregation_rule.trim().toUpperCase();
+    if (mode && !["SUM_INPUTS", "COUNT_PASSING_UNITS", "MANUAL"].includes(mode)) throw new Error("วิธีรวมข้อมูลไม่ถูกต้อง");
+    mapped.aggregation_rule = mode || null;
+  }
   const { data, error } = await db.from("indicators").update({ ...mapped, updated_at: new Date().toISOString() })
     .eq("indicator_id", indicatorId).select("indicator_id").maybeSingle();
   if (error) throw error;
@@ -239,7 +303,7 @@ async function getMonthlyEntries(token: string, fiscalYear: unknown, monthIndex:
     : allIndicators.filter((i) => links.some((link) => link.department_id === depId && link.indicator_id === i.indicator_id));
   const map = new Map(values.filter((v) => v.department_id === depId).map((v) => [v.indicator_id, camelValue(v)]));
   const mapped = new Map(allIndicators.map((i) => [i.indicator_id, camelIndicator(i)]));
-  const result = applicable.map((raw) => {
+  const result = applicable.filter((raw) => isScheduledThisMonth(raw.cadence, month)).map((raw) => {
     const i = mapped.get(raw.indicator_id)!;
     const v: any = map.get(i.indicatorId) ?? {};
     return {
@@ -250,20 +314,21 @@ async function getMonthlyEntries(token: string, fiscalYear: unknown, monthIndex:
   });
   if (depId === GROUP_ID) {
     for (const record of result) {
-      if (record.mappingStatus !== "VERIFIED" || record.resultType === "DIRECT") continue;
       const applicableLinks = links.filter((link) => link.indicator_id === record.indicatorId);
-      if (!applicableLinks.length) continue;
-      const linked = new Set(applicableLinks.map((link) => link.department_id));
-      const sourceRows = values.filter((v) => v.indicator_id === record.indicatorId && linked.has(v.department_id));
-      if (!sourceRows.length) continue;
-      const numerator = sourceRows.reduce((sum, row) => sum + Number(row.numerator || 0), 0);
-      const denominator = sourceRows.reduce((sum, row) => sum + Number(row.denominator || 0), 0);
-      record.numerator = numerator;
-      record.denominator = record.resultType === "COUNT" ? "" : denominator;
-      record.calculatedValue = record.resultType === "COUNT" ? numerator : denominator ? numerator / denominator * record.multiplier : "";
+      const derived = deriveGroupValue(record, applicableLinks, values, monthKey);
+      if (!derived) continue;
       record.isAutoDerived = true;
-      record.sourceCoverage = `${sourceRows.length}/${applicableLinks.length}`;
-      record.note = `ระบบคำนวณจาก ${sourceRows.length} จาก ${applicableLinks.length} หน่วยงาน`;
+      record.numerator = derived.numerator;
+      record.denominator = derived.denominator;
+      record.calculatedValue = derived.calculatedValue;
+      record.sourceCoverage = derived.sourceCoverage;
+      record.waitingForSources = derived.status === "waiting" || derived.status === "review";
+      record.sourceStatus = derived.status;
+      record.note = derived.status === "waiting"
+        ? `รอข้อมูลจากหน่วยงาน (${derived.sourceCoverage})`
+        : derived.status === "review"
+        ? `ตรวจสอบเกณฑ์/ตัวหารต้นทาง (${derived.sourceCoverage})`
+        : `คำนวณจากข้อมูลครบ ${derived.sourceCoverage} หน่วยงาน`;
     }
   }
   return result;
@@ -351,6 +416,10 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
     const relevant = mode === "ipd" ? links.filter((link) => link.indicator_id === indicator.indicatorId && IPD_IDS.includes(link.department_id)) : [];
     const monthly = months.map((month) => {
       if (mode !== "ipd") {
+        if (depId === GROUP_ID) {
+          const derived = deriveGroupValue(indicator, links.filter((link) => link.indicator_id === indicator.indicatorId), allValues, month.key);
+          if (derived) return { ...derived };
+        }
         const value = allValues.find((row) => row.department_id === depId && row.indicator_id === indicator.indicatorId && row.month_key === month.key);
         return value ? { value: Number(value.calculated_value), numerator: Number(value.numerator), denominator: Number(value.denominator), status: "reported" } : null;
       }
@@ -367,7 +436,7 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
         status: values.length === relevant.length ? "reported" : "partial", coverage: values.length, total: relevant.length,
       } : null;
     });
-    const present = monthly.filter(Boolean) as any[];
+    const present = monthly.filter((value: any) => value && value.value !== null && typeof value.value !== "undefined") as any[];
     let total: number | "" = "";
     if (indicator.resultType === "COUNT") total = present.reduce((sum, value) => sum + value.value, 0);
     else if (present.length && indicator.mappingStatus === "VERIFIED" && indicator.resultType !== "DIRECT") {
