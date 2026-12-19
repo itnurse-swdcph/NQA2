@@ -70,7 +70,8 @@ async function entry(){
   const dueEntries=allEntries.filter(m=>entryDueThisMonth(m.cadence,state.month));
   if(state.user.role==='group')for(const m of dueEntries){
     const mode=String(m.aggregationRule||'').trim().toUpperCase();
-    const sourceTotal=Number(m.applicableUnitCount)||String(m.sourceUnitList||'').split(/[,;、]/).filter(Boolean).length;
+    const sourceNames=String(m.sourceUnitList||'').split(/[,;、]/).map(x=>x.trim()).filter(x=>x&&!/^[—–-]+$/.test(x));
+    const sourceTotal=Number(m.applicableUnitCount)||sourceNames.length;
     if(mode==='MANUAL'||m.mappingStatus!=='VERIFIED'||m.resultType==='DIRECT'||!sourceTotal)continue;
     const coverage=String(m.sourceCoverage||'0/'+sourceTotal).split('/').map(Number),reported=coverage[0]||0,total=coverage[1]||sourceTotal;
     m.isAutoDerived=true;m.sourceCoverage=`${reported}/${total}`;m.waitingForSources=reported<total;m.sourceStatus=m.waitingForSources?'waiting':'COMPLETE';
