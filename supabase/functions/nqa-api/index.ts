@@ -3,6 +3,8 @@ import * as XLSX from "npm:xlsx@0.18.5";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const PERSONNEL_API_URL = "https://cdhcparkigajxiiyjzjm.supabase.co/functions/v1/nqa-personnel";
+const PERSONNEL_API_KEY = "sb_publishable_S7YJQGmgp0RIlvLsHpKB4Q_OFD0kmfL";
 const db = createClient(SUPABASE_URL, SERVICE_KEY, {
   auth: { autoRefreshToken: false, persistSession: false },
 });
@@ -22,6 +24,13 @@ const CORS_HEADERS = {
 };
 const MONTH_NAMES = ["ต.ค.", "พ.ย.", "ธ.ค.", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย."];
 const CALENDAR_MONTHS = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+const COST_FIELDS = ["ot_1h", "ot_2h", "ot_4h", "ot_8h", "ot_rate_2", "refer_duty", "evening_night_shift", "daily_wage", "pts", "p4p", "medical_reimbursement", "training_education"] as const;
+const COST_LABELS: Record<string, string> = {
+  ot_1h: "OT 1 ชั่วโมง", ot_2h: "OT 2 ชั่วโมง", ot_4h: "OT 4 ชั่วโมง", ot_8h: "OT 8 ชั่วโมง",
+  ot_rate_2: "OT Rate 2", refer_duty: "ค่าเวร Refer", evening_night_shift: "ค่าเวรบ่ายดึก",
+  daily_wage: "ค่าจ้างลูกจ้างรายวัน", pts: "พตส.", p4p: "P4P",
+  medical_reimbursement: "ค่ารักษาพยาบาล (เบิกทดแทนกรณีสำรองจ่าย)", training_education: "ค่าใช้จ่ายการอบรม/ศึกษาต่อ",
+};
 
 type User = { departmentId: string; type: string; name: string; role: "group" | "unit" };
 type Indicator = Record<string, any> & { indicatorId: string; resultType: string };
@@ -63,6 +72,144 @@ function validMonth(value: unknown): number {
   const month = Number(value);
   if (!Number.isInteger(month) || month < 0 || month > 11) throw new Error("เดือนไม่ถูกต้อง");
   return month;
+}
+
+async function callPersonnel(action: "roster" | "summary", token: string) {
+  const response = await fetch(PERSONNEL_API_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: PERSONNEL_API_KEY, Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body.error) throw new Error(body.error || "เชื่อมต่อทะเบียนบุคลากรไม่ได้");
+  return body.result;
+}
+
+function costMonth(year: number, month: number) {
+  const part = monthList(year)[month];
+  return { monthKey: part.key, monthIndex: month };
+}
+
+async function updateNqa009Unit(departmentId: string, year: number, monthIndex: number, sharedScopeId: string, staffCount: number, mapped = true) {
+  const { monthKey } = costMonth(year, monthIndex);
+  const stored = await rows<any>("staff_cost_entries", (q) => q.eq("fiscal_year", year).eq("month_key", monthKey).eq("department_id", sharedScopeId));
+  const complete = mapped && staffCount > 0 && stored.length >= staffCount;
+  const updatedAt = new Date().toISOString();
+  const calculatedValue = complete ? 100 : 0;
+  const { error } = await db.from("monthly_values").upsert({
+    record_key: [year, monthKey, departmentId, "NQA-009"].join("|"), fiscal_year: year, month_key: monthKey,
+    month_index: monthIndex, department_id: departmentId, indicator_id: "NQA-009", numerator: complete ? 1 : 0,
+    denominator: 1, calculated_value: calculatedValue,
+    note: mapped ? `${stored.length}/${staffCount} บุคลากรบันทึกค่าใช้จ่ายครบ` : "ยังไม่เชื่อมทะเบียนบุคลากร",
+    updated_by: "ระบบค่าใช้จ่ายบุคลากร", updated_at: updatedAt,
+  }, { onConflict: "fiscal_year,month_key,department_id,indicator_id" });
+  if (error) throw error;
+  return { complete, enteredCount: stored.length, staffCount };
+}
+
+async function refreshNqa009Group(token: string, year: number, monthIndex: number) {
+  const rosterSummary = await callPersonnel("summary", token);
+  const mapped = new Map((rosterSummary.departments || []).map((entry: any) => [entry.departmentId, entry]));
+  const months = monthIndex < 0 ? Array.from({ length: 12 }, (_, i) => i) : [monthIndex];
+  const periodRows = await rows<any>("staff_cost_entries", (q) => q.eq("fiscal_year", year));
+  const departments = await rows<any>("departments", (q) => q.eq("active", true));
+  const unitRows = months.flatMap((selectedMonth) => {
+    const monthKey = costMonth(year, selectedMonth).monthKey;
+    const costRows = periodRows.filter((row) => row.month_key === monthKey);
+    return departments.filter((department) => department.type !== "GROUP").map((department) => {
+      const roster: any = mapped.get(department.department_id) || {};
+      const sharedScopeId = roster.sharedScopeId || department.department_id;
+      const enteredCount = costRows.filter((row) => row.department_id === sharedScopeId).length;
+      const staffCount = Number(roster.count || 0);
+      const complete = Boolean(roster.mapped) && staffCount > 0 && enteredCount >= staffCount;
+      return {
+        record_key: [year, monthKey, department.department_id, "NQA-009"].join("|"), fiscal_year: year,
+        month_key: monthKey, month_index: selectedMonth, department_id: department.department_id, indicator_id: "NQA-009",
+        numerator: complete ? 1 : 0, denominator: 1, calculated_value: complete ? 100 : 0,
+        note: roster.mapped ? `${enteredCount}/${staffCount} บุคลากรบันทึกค่าใช้จ่ายครบ` : "ยังไม่เชื่อมทะเบียนบุคลากร",
+        updated_by: "ระบบค่าใช้จ่ายบุคลากร", updated_at: new Date().toISOString(),
+      };
+    });
+  });
+  if (unitRows.length) {
+    const { error } = await db.from("monthly_values").upsert(unitRows, { onConflict: "fiscal_year,month_key,department_id,indicator_id" });
+    if (error) throw error;
+  }
+}
+
+async function getStaffCosts(token: string, fiscalYear: unknown, monthIndex: unknown) {
+  const user = await authenticated(token);
+  if (user.type === "GROUP") throw new Error("กลุ่มการพยาบาลดูได้เฉพาะรายงานยอดรวม");
+  const year = validYear(fiscalYear), month = validMonth(monthIndex), roster = await callPersonnel("roster", token);
+  if (!roster.mapped) return { departmentId: user.departmentId, mapped: false, staff: [], entries: [] };
+  const sharedScopeId = String(roster.sharedScopeId || user.departmentId), monthKey = costMonth(year, month).monthKey;
+  const stored = await rows<any>("staff_cost_entries", (q) => q.eq("fiscal_year", year).eq("month_key", monthKey).eq("department_id", sharedScopeId));
+  const byId = new Map(stored.map((entry) => [entry.personnel_id, entry]));
+  const staff = (roster.staff || []).map((person: any) => ({
+    id: person.id, displayName: person.displayName, saved: byId.has(person.id),
+    amounts: byId.get(person.id) ? Object.fromEntries(COST_FIELDS.map((field) => [field, Number(byId.get(person.id)[field])])) : null,
+    updatedAt: byId.get(person.id)?.updated_at || "",
+  }));
+  const totals = Object.fromEntries(COST_FIELDS.map((field) => [field, stored.reduce((sum, row) => sum + Number(row[field] || 0), 0)]));
+  await updateNqa009Unit(user.departmentId, year, month, sharedScopeId, roster.count, true);
+  return { departmentId: user.departmentId, sharedScopeId, mapped: true, staff, savedCount: stored.length, staffCount: roster.count, totals };
+}
+
+async function saveStaffCost(token: string, payload: any) {
+  const user = await authenticated(token);
+  if (user.type === "GROUP") throw new Error("กลุ่มการพยาบาลไม่มีสิทธิ์บันทึกยอดรายบุคคล");
+  const year = validYear(payload?.fiscalYear), month = validMonth(payload?.monthIndex), roster = await callPersonnel("roster", token);
+  if (!roster.mapped) throw new Error("หน่วยงานนี้ยังไม่เชื่อมกับทะเบียนบุคลากร");
+  const person = (roster.staff || []).find((entry: any) => entry.id === payload?.personnelId);
+  if (!person) throw new Error("ไม่พบรายชื่อบุคลากรในหน่วยงานนี้");
+  const amounts: Record<string, number> = {};
+  for (const field of COST_FIELDS) {
+    const value = payload?.amounts?.[field];
+    if (value === "" || value === null || typeof value === "undefined") throw new Error(`กรุณากรอก${COST_LABELS[field]} (ใส่ 0 หากไม่มีค่าใช้จ่าย)`);
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount < 0) throw new Error(`${COST_LABELS[field]} ต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป`);
+    amounts[field] = amount;
+  }
+  const { monthKey } = costMonth(year, month);
+  const sharedScopeId = String(roster.sharedScopeId || user.departmentId);
+  const { error } = await db.from("staff_cost_entries").upsert({
+    fiscal_year: year, month_key: monthKey, month_index: month, department_id: sharedScopeId,
+    personnel_id: person.id, personnel_name: person.displayName, ...amounts, updated_by: user.name, updated_at: new Date().toISOString(),
+  }, { onConflict: "fiscal_year,month_key,department_id,personnel_id" });
+  if (error) throw error;
+  const progress = await updateNqa009Unit(user.departmentId, year, month, sharedScopeId, roster.count, true);
+  return { ok: true, ...progress, sharedScopeId };
+}
+
+async function getStaffCostSummary(token: string, fiscalYear: unknown, monthIndex: unknown) {
+  const user = await authenticated(token);
+  if (user.type !== "GROUP") throw new Error("เฉพาะกลุ่มการพยาบาลที่ดูยอดรวมได้");
+  const year = validYear(fiscalYear), month = validMonth(monthIndex);
+  await refreshNqa009Group(token, year, month);
+  const rosterSummary = await callPersonnel("summary", token);
+  const roster = new Map((rosterSummary.departments || []).map((entry: any) => [entry.departmentId, entry]));
+  const monthKey = costMonth(year, month).monthKey;
+  const [stored, departments] = await Promise.all([
+    rows<any>("staff_cost_entries", (q) => q.eq("fiscal_year", year).eq("month_key", monthKey)),
+    rows<any>("departments", (q) => q.eq("active", true)),
+  ]);
+  const fieldsTotal = (entries: any[]) => Object.fromEntries(COST_FIELDS.map((field) => [field, entries.reduce((sum, row) => sum + Number(row[field] || 0), 0)]));
+  const grouped = new Map<string, any[]>();
+  for (const row of stored) grouped.set(row.department_id, [...(grouped.get(row.department_id) || []), row]);
+  const reports = departments.filter((department) => department.type !== "GROUP").map((department) => {
+    const source: any = roster.get(department.department_id) || {};
+    const sharedScopeId = source.sharedScopeId || department.department_id;
+    const entries = grouped.get(sharedScopeId) || [];
+    const staffCount = Number(source.count || 0), enteredCount = entries.length;
+    return {
+      departmentId: department.department_id, departmentName: department.name, sharedScopeId,
+      mapped: Boolean(source.mapped), staffCount, enteredCount,
+      complete: Boolean(source.mapped) && staffCount > 0 && enteredCount >= staffCount,
+      totals: fieldsTotal(entries),
+    };
+  });
+  const uniqueEntries = [...grouped.values()].flat();
+  return { fiscalYear: year, monthIndex: month, fields: COST_FIELDS.map((id) => ({ id, label: COST_LABELS[id] })), departments: reports, totals: fieldsTotal(uniqueEntries), completeDepartments: reports.filter((row) => row.complete).length, departmentCount: reports.length };
 }
 
 function monthList(fiscalYear: number) {
@@ -306,6 +453,7 @@ async function updateIndicator(token: string, indicatorId: string, patch: Record
 async function getMonthlyEntries(token: string, fiscalYear: unknown, monthIndex: unknown, departmentId?: string) {
   const user = await authenticated(token);
   const year = validYear(fiscalYear), month = validMonth(monthIndex), depId = await permittedDepartment(user, departmentId);
+  if (depId === GROUP_ID) await refreshNqa009Group(token, year, month);
   const monthKey = monthList(year)[month].key;
   const [allIndicators, links, values] = await Promise.all([
     rows<any>("indicators", (q) => q.eq("active", true)),
@@ -421,6 +569,7 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
   let depId = departmentId || user.departmentId;
   if (user.type !== "GROUP") { mode = "unit"; depId = user.departmentId; }
   if (mode !== "ipd") depId = await permittedDepartment(user, depId);
+  if (depId === GROUP_ID) await refreshNqa009Group(token, year, -1);
   const [allIndicators, links, allValues, departments] = await Promise.all([
     rows<any>("indicators", (q) => q.eq("active", true)),
     rows<any>("indicator_departments", (q) => q.eq("active", true)),
@@ -538,6 +687,9 @@ async function dispatch(action: string, args: any[], request: Request) {
     case "updateIndicator": return await updateIndicator(token, args[1], args[2]);
     case "getMonthlyEntries": return await getMonthlyEntries(token, args[1], args[2], args[3]);
     case "saveMonthlyEntries": return await saveMonthlyEntries(token, args[1]);
+    case "getStaffCosts": return await getStaffCosts(token, args[1], args[2]);
+    case "saveStaffCost": return await saveStaffCost(token, args[1]);
+    case "getStaffCostSummary": return await getStaffCostSummary(token, args[1], args[2]);
     case "getReport": return await getReport(token, args[1], args[2], args[3]);
     case "exportReport": return await exportReport(token, args[1], args[2], args[3]);
     default: throw new Error("ไม่รองรับคำสั่งนี้");
