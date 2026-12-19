@@ -17,7 +17,7 @@ The browser interface collects monthly numerator and denominator values, shows e
 2. Keep the source workbook tabs and normalized database tabs together in the configured spreadsheet, then run `setupNQADatabase()` once. The function creates missing tabs and imports 108 indicators and their unit mappings from the private source workbook tabs.
 3. Deploy the Apps Script project as a web app. Set the deployment audience to the hospital’s approved access policy.
 4. Put the deployed `/exec` URL in `config.js` as `gasWebAppUrl`.
-5. Enable GitHub Pages for the repository with **GitHub Actions**. The workflow in `.github/workflows/pages.yml` publishes the static frontend.
+5. In the repository's **Settings → Pages**, select **GitHub Actions** as the build and deployment source. The workflow in `.github/workflows/pages.yml` publishes the static frontend.
 
 Do not commit the source workbook, normalized catalog, PIN, PIN hash, or Script Properties. The public GitHub repository contains application source only.
 
@@ -30,4 +30,4 @@ Do not commit the source workbook, normalized catalog, PIN, PIN hash, or Script 
 - `.github/workflows/pages.yml` — GitHub Pages deployment
 - `docs/system-plan.md` — data and operational notes
 
-The Apps Script backend and sheet schema have been installed in the linked project and spreadsheet. Public web deployment is pending the owner’s choice of who may access the web app.
+The Apps Script source and schema are installed; the spreadsheet has been seeded with 108 indicators, 24 departments plus the nursing group, and 1,213 applicability mappings. Apps Script web deployment is pending approval of its audience. GitHub Actions is configured, but the initial Pages setup could not create a Pages site through the connected API; enable Pages under repository Settings → Pages and choose GitHub Actions. Until both steps are complete, `config.js` remains intentionally blank and the hosted frontend cannot connect to the database.
