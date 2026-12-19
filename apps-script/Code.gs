@@ -36,7 +36,7 @@ function dispatchApi_(action,args) {
 }
 function postMessageResult_(message) {
   const safeJson=JSON.stringify(message).replace(/</g,'\\u003c');
-  return HtmlService.createHtmlOutput('<!doctype html><meta charset="utf-8"><script>parent.postMessage('+safeJson+',"*");</script>').setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  return HtmlService.createHtmlOutput('<!doctype html><meta charset="utf-8"><script>window.top.postMessage('+safeJson+',"*");</script>').setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }
 
 /** Run once from Apps Script to create/seed the database tabs. Safe to rerun. */
