@@ -91,7 +91,8 @@ function isScheduledThisMonth(cadence: unknown, monthIndex: number): boolean {
   const dateMatch = text.match(/(?:^|\D)(\d{1,2})\s*ก\.?ย\.?/);
   if (dateMatch) explicit.push(11);
   if (explicit.length) return explicit.includes(monthIndex);
-  if (/1\s*ปี|ปีละ|รอบสำรวจ/.test(text)) return false;
+  if (/(?:1\s*ปี|ปีละครั้ง|ปีละ\s*1)/.test(text)) return monthIndex === 11;
+  if (/รอบสำรวจ/.test(text)) return false;
   return true;
 }
 
