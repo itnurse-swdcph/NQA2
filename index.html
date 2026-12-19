@@ -15,6 +15,7 @@
 <script>
 const MONTHS=['ต.ค.','พ.ย.','ธ.ค.','ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.'];
 function currentFiscalPeriod(){const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit'}).formatToParts(new Date()),year=Number(parts.find(x=>x.type==='year')?.value),month=Number(parts.find(x=>x.type==='month')?.value);return {year:year+543+(month>=10?1:0),month:(month+2)%12}}
+function compareIndicatorId(a,b){return String(a.indicatorId||'').localeCompare(String(b.indicatorId||''),'en',{numeric:true,sensitivity:'base'})}
 const CURRENT_PERIOD=currentFiscalPeriod();
 function monthSelect(id='monthSelect'){return `<select id="${id}" class="select" data-month-select aria-label="เลือกเดือนรายงาน">${MONTHS.map((m,i)=>`<option value="${i}" ${i===state.month?'selected':''}>${m} ${i<3?state.year-1:state.year}</option>`).join('')}</select>`}
 const COST_FIELDS=[['ot_1h','OT 1 ชั่วโมง'],['ot_2h','OT 2 ชั่วโมง'],['ot_4h','OT 4 ชั่วโมง'],['ot_8h','OT 8 ชั่วโมง'],['ot_rate_2','OT Rate 2'],['refer_duty','ค่าเวร Refer'],['evening_night_shift','ค่าเวรบ่ายดึก'],['daily_wage','ค่าจ้างลูกจ้างรายวัน'],['pts','พตส.'],['p4p','P4P'],['medical_reimbursement','ค่ารักษาพยาบาล (เบิกทดแทนกรณีสำรองจ่าย)'],['training_education','ค่าใช้จ่ายการอบรม/ศึกษาต่อ']];
@@ -49,7 +50,7 @@ async function renderPage(){const c=$('#content');c.classList.add('spinner');try
 async function overview(){
   const group=state.user.role==='group',dep=state.user.departmentId;
   const report=state.demo?{rows:[]}:await callApi('getReport',state.token,state.year,group?'all':'unit',dep);
-  const rows=report.rows||[],idx=state.month,dueRows=rows.filter(r=>entryDueThisMonth(r.cadence,idx)),reported=dueRows.filter(r=>r.months[idx]&&r.months[idx].value!==null&&r.months[idx].value!==undefined&&!['waiting','partial','empty','review'].includes(r.months[idx].status)),missing=dueRows.length-reported.length,verified=rows.filter(r=>r.mappingStatus==='VERIFIED').length;
+  const rows=(report.rows||[]).sort(compareIndicatorId),idx=state.month,dueRows=rows.filter(r=>entryDueThisMonth(r.cadence,idx)),reported=dueRows.filter(r=>r.months[idx]&&r.months[idx].value!==null&&r.months[idx].value!==undefined&&!['waiting','partial','empty','review'].includes(r.months[idx].status)),missing=dueRows.length-reported.length,verified=rows.filter(r=>r.mappingStatus==='VERIFIED').length;
   state.dashboardRows=rows;state.dashboardSync=new Date();document.querySelectorAll('.connection .dot').forEach(d=>{d.style.background='#10b981';d.classList.add('pulse')});if($('#apiStatus'))$('#apiStatus').textContent='Supabase API · เชื่อมต่อแล้ว';if($('#dbStatus'))$('#dbStatus').textContent='ฐานข้อมูล · เชื่อมต่อแล้ว';if($('#syncStatus'))$('#syncStatus').textContent='ซิงก์ข้อมูล · ทุก 60 วินาที';if($('#liveText'))$('#liveText').textContent='ซิงก์แล้ว';
   const title=group?'ภาพรวมภารกิจด้านการพยาบาล':`ภาพรวม ${state.user.name}`;
   const subtitle=group?`ภาพรวมทุกหน่วยงาน · ปีงบประมาณ ${state.year}`:`ข้อมูลตัวชี้วัด ${state.user.name} · ปีงบประมาณ ${state.year}`;
@@ -114,7 +115,7 @@ async function entry(){
 }
 async function indicators(){
   const group=state.user.role==='group',view=group?(state.indicatorView||'group'):'scope';
-  if(!state.demo){state.indicators=await callApi('getIndicators',state.token,view,state.year,state.month);state.indicatorEntries=await callApi('getMonthlyEntries',state.token,state.year,state.month,state.user.departmentId)}else state.indicatorEntries=[];
+  if(!state.demo){state.indicators=(await callApi('getIndicators',state.token,view,state.year,state.month)).sort(compareIndicatorId);state.indicatorEntries=await callApi('getMonthlyEntries',state.token,state.year,state.month,state.user.departmentId)}else state.indicatorEntries=[];
   const savedById=new Map((state.indicatorEntries||[]).map(entry=>[entry.indicatorId,entry]));
   const allView=group&&view==='all';
   const rows=state.indicators.map(m=>{const saved=savedById.get(m.indicatorId),items=subitemsFromNote(saved?.note),isListMetric=['NQA-001','NQA-002'].includes(m.indicatorId),due=entryDueThisMonth(m.cadence,state.month),listText=isListMetric?(items.length?items.map(item=>esc(item.name)).join(' · '):'ยังไม่มีรายการ'):'—',canManage=isListMetric&&!state.demo&&!allView&&!saved?.isAutoDerived&&due,listCell=isListMetric?(allView?(m.departmentLists?.length?m.departmentLists.map(unit=>`<div><b>${esc(unit.departmentName)}</b> · ${unit.items.map(esc).join(' · ')}</div>`).join(''):'ยังไม่มีรายการที่หน่วยงานบันทึกในรอบนี้'):`<div class="metric-item-names">${listText}</div>${canManage?`<button class="btn item-manage" data-manage-subitems="${esc(m.indicatorId)}">${items.length?'แก้ไขรายการ':'เพิ่มรายการ'}</button>`:(!due?`<small class="status">เปิดเพิ่มได้ในเดือน ${esc(/รายปี|1\s*ปี|ปีละครั้ง|ปีละ\s*1/.test(m.cadence||'')?'ก.ย.':(m.cadence||'ที่กำหนด'))}</small>`:'')}`):'—';const departments=(m.applicableDepartments||[]).map(name=>esc(name)).join(' · ')||'กลุ่มการพยาบาล';return `<tr data-search="${esc(m.indicatorId+' '+m.name+' '+items.map(item=>item.name).join(' ')+' '+departments+' '+(m.departmentLists||[]).flatMap(unit=>unit.items).join(' '))}"><td>${esc(m.indicatorId)}</td><td>${esc(m.name)}<div class="status">${esc(m.dimension||'')}</div></td><td>${esc(m.target||'')}</td><td>${esc(m.numeratorDefinition||'')}</td><td>${esc(m.denominatorDefinition||'—')}</td><td>${esc(m.cadence||'')}</td><td>${esc(m.aggregationRule||'')}</td><td>${m.mappingStatus==='VERIFIED'?'<span class="tag">ตรวจสอบแล้ว</span>':'<span class="warn">รอตรวจสอบ</span>'}</td>${allView?`<td>${departments}</td>`:''}<td>${listCell}</td>${group?`<td>${allView?'—':`<button class="btn" data-edit="${esc(m.indicatorId)}">${icon('edit')} แก้ไขนิยาม</button>`}</td>`:''}</tr>`}).join('');
@@ -169,6 +170,7 @@ async function refreshReport(){
   state.scope=scope;if($('#reportDeptWrap'))$('#reportDeptWrap').hidden=scope!=='unit';
   if(state.demo){$('#reportTable').innerHTML='<div class="empty">รายงานจะแสดงเมื่อเชื่อมต่อฐานข้อมูล</div>';return}
   state.report=await callApi('getReport',state.token,state.year,apiScope,dep);
+  state.report.rows.sort(compareIndicatorId);
   state.reportItemDetails={};
   for(const detail of state.report.details||[]){const monthIndex=Number(detail.monthIndex);if(!state.reportItemDetails[detail.indicatorId])state.reportItemDetails[detail.indicatorId]={};state.reportItemDetails[detail.indicatorId][monthIndex]=(state.reportItemDetails[detail.indicatorId][monthIndex]||[]).concat((detail.items||[]).map(item=>({...item,departmentName:detail.departmentName||DEPT_NAMES[detail.departmentId]||''})));}
   if(!state.report.details){
