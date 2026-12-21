@@ -9,9 +9,9 @@
   "theme_color": "#ffffff",
   "icons": [
     {
-      "src": "nqa-logo.svg",
-      "sizes": "256x256",
-      "type": "image/svg+xml",
+      "src": "NQA.png",
+      "sizes": "any",
+      "type": "image/png",
       "purpose": "any"
     }
   ]
