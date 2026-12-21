@@ -242,7 +242,7 @@ async function getStaffCostYearSummary(token: string, fiscalYear: unknown, selec
     });
     const totals = fieldsTotal(entries);
     const totalAmount = COST_FIELDS.reduce((sum, field) => sum + Number(totals[field] || 0), 0);
-    return { monthIndex: month.index, monthKey: month.key, label: month.label, totals, totalAmount,
+    return { monthIndex: month.index, monthKey: month.key, label: month.label, enteredCount: entries.length, totals, totalAmount,
       completeDepartments: reports.filter((row) => row.complete).length, departmentCount: reports.length };
   });
   const departmentReports = departments.filter((department) => department.type !== "GROUP").map((department) => {
@@ -260,7 +260,7 @@ async function getStaffCostYearSummary(token: string, fiscalYear: unknown, selec
   const annualEntries = [...uniqueByMonthScope.values()].flat();
   const totals = fieldsTotal(annualEntries);
   return { fiscalYear: year, selectedMonth: selected, fields: COST_FIELDS.map((id) => ({ id, label: COST_LABELS[id] })),
-    monthly, departments: departmentReports, totals, totalAmount: COST_FIELDS.reduce((sum, field) => sum + Number(totals[field] || 0), 0) };
+    monthly, departments: departmentReports, totals, enteredCount: annualEntries.length, totalAmount: COST_FIELDS.reduce((sum, field) => sum + Number(totals[field] || 0), 0) };
 }
 
 function monthList(fiscalYear: number) {
@@ -593,12 +593,15 @@ async function saveMonthlyEntries(token: string, payload: any) {
     const note = String(entry.note || "");
     if (numerator === "" && denominator === "" && !note.trim()) continue;
     if (numerator === "" || (!isCount && denominator === "")) throw new Error(`${indicator.indicatorId} กรุณากรอก${numerator === "" ? "ตัวตั้ง" : "ตัวหาร"}`);
-    if (!isCount && Number(denominator) === 0 && !["NQA-001", "NQA-002"].includes(indicator.indicatorId)) throw new Error(`${indicator.indicatorId} ตัวหารต้องมากกว่า 0`);
+    const zeroZero = Number(numerator) === 0 && Number(denominator) === 0;
+    if (!isCount && Number(denominator) === 0 && !zeroZero) throw new Error(`${indicator.indicatorId} ตัวหารต้องมากกว่า 0 หรือบันทึกเป็น 0/0 เมื่อไม่มีข้อมูล`);
     if (["NQA-001", "NQA-002"].includes(indicator.indicatorId)) {
       const items = parseIndicatorSubitems(note);
-      if (!items || items.some((item: any) => !String(item.name ?? "").trim())) throw new Error(`${indicator.indicatorId} ต้องมีชื่อรายการครบก่อนบันทึก`);
-      if (!Number.isInteger(Number(numerator)) || !Number.isInteger(Number(denominator)) || Number(numerator) > Number(denominator) || Number(denominator) !== items.length) {
-        throw new Error(`${indicator.indicatorId} ตัวตั้งต้องเป็นจำนวนรายการที่ผ่าน และตัวหารต้องเท่ากับจำนวนรายการที่เพิ่ม`);
+      if (!(zeroZero && (!items || items.length === 0))) {
+        if (!items || items.some((item: any) => !String(item.name ?? "").trim())) throw new Error(`${indicator.indicatorId} ต้องมีชื่อรายการครบก่อนบันทึก`);
+        if (!Number.isInteger(Number(numerator)) || !Number.isInteger(Number(denominator)) || Number(numerator) > Number(denominator) || Number(denominator) !== items.length) {
+          throw new Error(`${indicator.indicatorId} ตัวตั้งต้องเป็นจำนวนรายการที่ผ่าน และตัวหารต้องเท่ากับจำนวนรายการที่เพิ่ม`);
+        }
       }
     }
     const calculatedValue = isCount ? Number(numerator) : Number(denominator) ? Number(numerator) / Number(denominator) * indicatorMultiplier(indicator) : null;
@@ -669,7 +672,7 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
           const derived = deriveGroupValue(indicator, relevant, allValues, month.key);
           if (derived) return { ...derived };
           const groupValue = allValues.find((row) => row.department_id === GROUP_ID && row.indicator_id === indicator.indicatorId && row.month_key === month.key);
-          if (groupValue) return { value: groupValue.calculated_value == null ? null : Number(groupValue.calculated_value), numerator: Number(groupValue.numerator), denominator: Number(groupValue.denominator), status: groupValue.calculated_value == null ? "empty" : "reported" };
+          if (groupValue) return { value: groupValue.calculated_value == null ? null : Number(groupValue.calculated_value), numerator: Number(groupValue.numerator), denominator: Number(groupValue.denominator), status: groupValue.calculated_value == null ? (groupValue.numerator != null && groupValue.denominator != null ? "reported_no_result" : "empty") : "reported" };
         }
         if (!indicator.groupApplicable && relevant.length) {
           const values = allValues.filter((row) => row.month_key === month.key && row.indicator_id === indicator.indicatorId && relevant.some((link) => link.department_id === row.department_id));
@@ -689,7 +692,7 @@ async function getReport(token: string, fiscalYear: unknown, scope = "unit", dep
         return value ? {
           value: value.calculated_value == null ? null : Number(value.calculated_value),
           numerator: Number(value.numerator), denominator: Number(value.denominator),
-          status: value.calculated_value == null ? "empty" : "reported",
+          status: value.calculated_value == null ? (value.numerator != null && value.denominator != null ? "reported_no_result" : "empty") : "reported",
         } : null;
       }
       const values = allValues.filter((row) => row.month_key === month.key && row.indicator_id === indicator.indicatorId && relevant.some((link) => link.department_id === row.department_id));
